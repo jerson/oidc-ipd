@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,31 +13,52 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	jose "gopkg.in/square/go-jose.v2"
 )
 
+const (
+	rsaAlgorithm   = "RS256"
+	rsaKeyID       = "1"
+	mlDSAAlgorithm = "ML-DSA-44"
+	mlDSAKeyID     = "ml-dsa-44"
+)
+
 var (
-	userName      = os.Getenv("OIDC_USER_NAME")
-	userLastName  = os.Getenv("OIDC_USER_LAST_NAME")
-	userEmail     = os.Getenv("OIDC_USER_EMAIL")
-	userZoneInfo  = os.Getenv("OIDC_USER_ZONE_INFO")
-	userLocale    = os.Getenv("OIDC_USER_LOCALE")
-	user          = os.Getenv("OIDC_USER")
-	issuer        = os.Getenv("OIDC_ISSUER")
-	rsaPrivateKey *rsa.PrivateKey
-	rsaPublicKey  *rsa.PublicKey
+	userName           = os.Getenv("OIDC_USER_NAME")
+	userLastName       = os.Getenv("OIDC_USER_LAST_NAME")
+	userEmail          = os.Getenv("OIDC_USER_EMAIL")
+	userZoneInfo       = os.Getenv("OIDC_USER_ZONE_INFO")
+	userLocale         = os.Getenv("OIDC_USER_LOCALE")
+	user               = os.Getenv("OIDC_USER")
+	issuer             = os.Getenv("OIDC_ISSUER")
+	postQuantumEnabled = !strings.EqualFold(os.Getenv("OIDC_POST_QUANTUM_ENABLED"), "false")
+	rsaPrivateKey      *rsa.PrivateKey
+	rsaPublicKey       *rsa.PublicKey
+	mlDSAPrivateKey    *mldsa44.PrivateKey
+	mlDSAPublicKey     *mldsa44.PublicKey
 )
 var defaultAddress = map[string]string{
 	"region":  "WA",
 	"country": "United States",
 }
-var authCodeScopeMap = make(map[string]string)
-var authCodeClientMap = make(map[string]string)
-var authCodeNonceMap = make(map[string]string)
+
+type authorizationCode struct {
+	clientID string
+	scope    string
+	nonce    string
+	useMLDSA bool
+}
+
+var (
+	authCodesMu sync.RWMutex
+	authCodes   = make(map[string]authorizationCode)
+)
 
 func initKeys() error {
 	var err error
@@ -45,7 +67,11 @@ func initKeys() error {
 		return err
 	}
 	rsaPublicKey = &rsaPrivateKey.PublicKey
-	return nil
+	if !postQuantumEnabled {
+		return nil
+	}
+	mlDSAPublicKey, mlDSAPrivateKey, err = mldsa44.GenerateKey(rand.Reader)
+	return err
 }
 
 func logRequest(r *http.Request) {
@@ -76,6 +102,10 @@ func logRequest(r *http.Request) {
 func discoveryHandler(w http.ResponseWriter, r *http.Request) {
 	logRequest(r)
 
+	algorithms := []string{rsaAlgorithm}
+	if postQuantumEnabled {
+		algorithms = append(algorithms, mlDSAAlgorithm)
+	}
 	response := map[string]interface{}{
 		"issuer":                                issuer,
 		"authorization_endpoint":                issuer + "/authorize",
@@ -84,7 +114,7 @@ func discoveryHandler(w http.ResponseWriter, r *http.Request) {
 		"jwks_uri":                              issuer + "/jwks.json",
 		"response_types_supported":              []string{"code", "token", "id_token", "code id_token", "code token", "id_token token"},
 		"subject_types_supported":               []string{"public"},
-		"id_token_signing_alg_values_supported": []string{"RS256"},
+		"id_token_signing_alg_values_supported": algorithms,
 	}
 	jsonResponse(w, response)
 }
@@ -94,34 +124,44 @@ func jwksHandler(w http.ResponseWriter, r *http.Request) {
 
 	jwk := jose.JSONWebKey{
 		Key:       rsaPublicKey,
-		KeyID:     "1",
-		Algorithm: string(jose.RS256),
+		KeyID:     rsaKeyID,
+		Algorithm: rsaAlgorithm,
 		Use:       "sig",
 	}
-	keySet := jose.JSONWebKeySet{
-		Keys: []jose.JSONWebKey{jwk},
+	keys := []interface{}{jwk}
+	if postQuantumEnabled {
+		keys = append(keys, map[string]string{
+			"kty": "AKP",
+			"kid": mlDSAKeyID,
+			"alg": mlDSAAlgorithm,
+			"use": "sig",
+			"pub": base64.RawURLEncoding.EncodeToString(mlDSAPublicKey.Bytes()),
+		})
 	}
-	jsonResponse(w, keySet)
+	jsonResponse(w, map[string][]interface{}{"keys": keys})
 }
 
 func authorizeHandler(w http.ResponseWriter, r *http.Request) {
 	logRequest(r)
 
-	clientID := r.URL.Query().Get("client_id")
-	redirectURI := r.URL.Query().Get("redirect_uri")
-	state := r.URL.Query().Get("state")
-	responseType := r.URL.Query().Get("response_type")
-	scope := r.URL.Query().Get("scope")
-	nonce := r.URL.Query().Get("nonce")
+	query := r.URL.Query()
+	clientID := query.Get("client_id")
+	redirectURI := query.Get("redirect_uri")
+	state := query.Get("state")
+	responseType := query.Get("response_type")
+	scope := query.Get("scope")
+	nonce := query.Get("nonce")
 
 	if clientID == "" || redirectURI == "" || state == "" || responseType == "" || scope == "" {
 		http.Error(w, "Invalid request parameters", http.StatusBadRequest)
 		return
 	}
+
+	useMLDSA := postQuantumEnabled && responseType == "code" && nonce != ""
 	authCode := uuid.New().String()
-	authCodeScopeMap[authCode] = scope
-	authCodeNonceMap[authCode] = nonce
-	authCodeClientMap[authCode] = clientID
+	authCodesMu.Lock()
+	authCodes[authCode] = authorizationCode{clientID: clientID, scope: scope, nonce: nonce, useMLDSA: useMLDSA}
+	authCodesMu.Unlock()
 
 	redirectURL, _ := url.Parse(redirectURI)
 	params := url.Values{}
@@ -164,21 +204,11 @@ func tokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientID, ok := authCodeClientMap[code]
+	authCodesMu.RLock()
+	auth, ok := authCodes[code]
+	authCodesMu.RUnlock()
 	if !ok {
 		http.Error(w, "Invalid or expired authorization code", http.StatusUnauthorized)
-		return
-	}
-
-	scope, ok := authCodeNonceMap[code]
-	if !ok {
-		http.Error(w, "Missing scope for authorization code", http.StatusUnauthorized)
-		return
-	}
-
-	nonce, ok := authCodeNonceMap[code]
-	if !ok {
-		http.Error(w, "Missing scope for authorization code", http.StatusUnauthorized)
 		return
 	}
 
@@ -187,7 +217,7 @@ func tokenHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to generate access token", http.StatusInternalServerError)
 		return
 	}
-	idToken, err := generateIDToken(clientID, scope, nonce)
+	idToken, err := generateIDToken(auth)
 	if err != nil {
 		http.Error(w, "Failed to generate ID token", http.StatusInternalServerError)
 		return
@@ -246,7 +276,7 @@ func generateAccessToken() (string, error) {
 	log.Printf("Generating access token with claims: %v", claims)
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	token.Header["kid"] = "1"
+	token.Header["kid"] = rsaKeyID
 	tokenString, err := token.SignedString(rsaPrivateKey)
 	if err != nil {
 		return "", err
@@ -254,20 +284,20 @@ func generateAccessToken() (string, error) {
 	return tokenString, nil
 }
 
-func generateIDToken(clientID, scope, nonce string) (string, error) {
+func generateIDToken(auth authorizationCode) (string, error) {
 	claims := jwt.MapClaims{
 		"sub": user,
-		"aud": clientID,
+		"aud": auth.clientID,
 		"iss": issuer,
 		"iat": time.Now().Unix(),
 		"exp": time.Now().Add(time.Hour * 1).Unix(),
 	}
-	if strings.Contains(scope, "email") {
+	if strings.Contains(auth.scope, "email") {
 		claims["email"] = userEmail
 		claims["verified"] = true
 	}
 
-	if strings.Contains(scope, "profile") {
+	if strings.Contains(auth.scope, "profile") {
 		claims["name"] = userName
 		claims["nickname"] = user
 		claims["given_name"] = userName
@@ -276,20 +306,36 @@ func generateIDToken(clientID, scope, nonce string) (string, error) {
 		claims["locale"] = userLocale
 	}
 
-	if strings.Contains(scope, "address") {
+	if strings.Contains(auth.scope, "address") {
 		claims["address"] = defaultAddress
 	}
-	if nonce != "" {
-		claims["nonce"] = nonce
+	if auth.nonce != "" {
+		claims["nonce"] = auth.nonce
 	}
 
+	if auth.useMLDSA {
+		return signMLDSAIDToken(claims)
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	token.Header["kid"] = "1"
-	tokenString, err := token.SignedString(rsaPrivateKey)
+	token.Header["kid"] = rsaKeyID
+	return token.SignedString(rsaPrivateKey)
+}
+
+func signMLDSAIDToken(claims jwt.MapClaims) (string, error) {
+	// Reuse the JWT library's compact encoding and sign the raw JWS input.
+	token := &jwt.Token{
+		Header: map[string]interface{}{"typ": "JWT", "alg": mlDSAAlgorithm, "kid": mlDSAKeyID},
+		Claims: claims,
+	}
+	input, err := token.SigningString()
 	if err != nil {
 		return "", err
 	}
-	return tokenString, nil
+	var signature [mldsa44.SignatureSize]byte
+	if err := mldsa44.SignTo(mlDSAPrivateKey, []byte(input), nil, true, signature[:]); err != nil {
+		return "", err
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(signature[:]), nil
 }
 
 func jsonResponse(w http.ResponseWriter, data interface{}) {
@@ -317,6 +363,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize keys: %v", err)
 	}
+	log.Printf("Post-quantum ID token signing enabled: %t", postQuantumEnabled)
 
 	http.HandleFunc("/.well-known/openid-configuration", discoveryHandler)
 	http.HandleFunc("/jwks.json", jwksHandler)
